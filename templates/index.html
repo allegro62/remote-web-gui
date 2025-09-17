@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>Remote Desktop Client</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.7.2/socket.io.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pako/2.1.0/pako.min.js"></script>
+    <style>
+        html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background-color: #1a202c; }
+        #remote-desktop-container { width: 100%; height: 100%; display: flex; justify-content: center; align-items: center; cursor: none; position: relative; }
+        #desktop-stream { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 0.5rem; box-shadow: 0 0 20px rgba(0,0,0,0.5); display: none; }
+        #stream-placeholder { font-family: sans-serif; color: #a0aec0; font-size: 1.25rem; }
+        .status-bar { position: fixed; top: 1rem; right: 1rem; display: flex; gap: 1rem; align-items: center; z-index: 10; }
+        .indicator { padding: 0.5rem 1rem; border-radius: 9999px; font-family: sans-serif; font-size: 0.875rem; font-weight: 600; }
+        .nav-btn { background-color: #4f46e5; color: white; padding: 0.5rem 1rem; border-radius: 0.5rem; text-decoration: none; font-weight: 600; transition: background-color 0.2s; }
+        .nav-btn:hover { background-color: #4338ca; }
+    </style>
+</head>
+<body class="bg-gray-900 text-white">
+
+    <div class="status-bar">
+        <div id="status-indicator" class="indicator bg-red-500 text-white">Connecting...</div>
+        {% if session.is_admin %}
+        <a href="/admin" class="nav-btn">Admin Panel</a>
+        {% endif %}
+        <a href="/logout" class="nav-btn bg-red-600 hover:bg-red-700">Logout</a>
+    </div>
+
+    <div id="remote-desktop-container">
+        <img id="desktop-stream" alt="Remote desktop stream.">
+        <div id="stream-placeholder">Waiting for stream...</div>
+    </div>
+
+    <script>
+        document.addEventListener('DOMContentLoaded', (event) => {
+            const socket = io.connect(window.location.origin);
+            const desktopStream = document.getElementById('desktop-stream');
+            const statusIndicator = document.getElementById('status-indicator');
+            const streamPlaceholder = document.getElementById('stream-placeholder');
+
+            let lastFrameTime = Date.now();
+            let currentObjectUrl = null;
+            let audioContext;
+            let nextStartTime = 0;
+            const SAMPLE_RATE = 48000;
+
+            function initAudio() {
+                if (!audioContext) {
+                    try {
+                        audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: SAMPLE_RATE, latencyHint: 'interactive' });
+                    } catch (e) {
+                        console.error('Web Audio API is not supported.', e);
+                        statusIndicator.textContent = 'Connected (Audio NOT supported)';
+                    }
+                }
+            }
+
+            socket.on('connect', () => {
+                statusIndicator.textContent = 'Connected';
+                statusIndicator.classList.remove('bg-red-500');
+                statusIndicator.classList.add('bg-green-500');
+                initAudio();
+            });
+
+            socket.on('disconnect', () => {
+                statusIndicator.textContent = 'Disconnected';
+                statusIndicator.classList.remove('bg-green-500');
+                statusIndicator.classList.add('bg-red-500');
+                window.location.href = "/login";
+            });
+
+            socket.on('connect_error', () => window.location.href = "/login");
+
+            socket.on('desktop-stream', (compressedData) => {
+                try {
+                    const decompressedData = pako.inflate(compressedData);
+                    const blob = new Blob([decompressedData], { type: 'image/jpeg' });
+                    if (currentObjectUrl) URL.revokeObjectURL(currentObjectUrl);
+                    currentObjectUrl = URL.createObjectURL(blob);
+                    desktopStream.src = currentObjectUrl;
+                    desktopStream.style.display = 'block';
+                    streamPlaceholder.style.display = 'none';
+                    lastFrameTime = Date.now();
+                } catch (err) { console.error('Decompression failed:', err); }
+            });
+
+            socket.on('audio-stream', (audioData) => {
+                if (!audioContext || audioContext.state === 'suspended') return;
+                const audioArray = new Int16Array(audioData);
+                const float32Array = new Float32Array(audioArray.length);
+                for (let i = 0; i < audioArray.length; i++) {
+                    float32Array[i] = audioArray[i] / 32768.0;
+                }
+                const audioBuffer = audioContext.createBuffer(1, float32Array.length, SAMPLE_RATE);
+                audioBuffer.copyToChannel(float32Array, 0);
+                const source = audioContext.createBufferSource();
+                source.buffer = audioBuffer;
+                source.connect(audioContext.destination);
+                const currentTime = audioContext.currentTime;
+                if (currentTime > nextStartTime) nextStartTime = currentTime;
+                source.start(nextStartTime);
+                nextStartTime += audioBuffer.duration;
+            });
+
+            setInterval(() => {
+                if (Date.now() - lastFrameTime > 5000) {
+                    desktopStream.style.display = 'none';
+                    streamPlaceholder.style.display = 'block';
+                    streamPlaceholder.textContent = 'Stream interrupted. Reconnecting...';
+                }
+            }, 5000);
+
+            // --- User Input Handlers ---
+            function getRelativeCoords(event) {
+                const rect = desktopStream.getBoundingClientRect();
+                const clientX = event.touches ? event.touches[0].clientX : event.clientX;
+                const clientY = event.touches ? event.touches[0].clientY : event.clientY;
+                if (rect.width === 0 || rect.height === 0) return null;
+                const x = (clientX - rect.left) / rect.width;
+                const y = (clientY - rect.top) / rect.height;
+                return { x: Math.max(0, Math.min(1, x)), y: Math.max(0, Math.min(1, y)) };
+            }
+
+            function handleMouseEvent(eventType, event) {
+                const coords = getRelativeCoords(event);
+                if (coords) {
+                   if (eventType === 'mouse-click') {
+                        const button = event.type === 'contextmenu' ? 'right' : 'left';
+                        socket.emit(eventType, { ...coords, button: button });
+                    } else {
+                        socket.emit(eventType, coords);
+                    }
+                }
+            }
+
+            const container = document.getElementById('remote-desktop-container');
+            container.addEventListener('mousemove', (e) => handleMouseEvent('mouse-move', e));
+            container.addEventListener('touchmove', (e) => { e.preventDefault(); handleMouseEvent('mouse-move', e); });
+            container.addEventListener('click', (e) => handleMouseEvent('mouse-click', e));
+            container.addEventListener('touchend', (e) => {
+                if (e.changedTouches.length === 1) handleMouseEvent('mouse-click', e.changedTouches[0]);
+            });
+            container.addEventListener('contextmenu', (e) => { e.preventDefault(); handleMouseEvent('mouse-click', e); });
+            window.addEventListener('keydown', (e) => {
+                // Do not block F5, Ctrl+R, etc. for browser refresh/dev
+                if ((e.ctrlKey && (e.key === 'r' || e.key === 'R')) || e.key === 'F5') return;
+                e.preventDefault();
+                const keyMap = { 'ArrowUp': 'up', 'ArrowDown': 'down', 'ArrowLeft': 'left', 'ArrowRight': 'right', 'Escape': 'esc', 'Tab': 'tab', 'Enter': 'enter', 'Backspace': 'backspace', 'Delete': 'delete', ' ': 'space' };
+                // If key is a single printable character, send as type-text
+                if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+                    socket.emit('type-text', { text: e.key });
+                } else if (keyMap[e.key]) {
+                    socket.emit('key-press', { key: keyMap[e.key] });
+                }
+            });
+        });
+    </script>
+
+</body>
+</html>
+
