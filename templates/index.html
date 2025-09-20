@@ -35,7 +35,7 @@
 
     <script>
         document.addEventListener('DOMContentLoaded', (event) => {
-            const socket = io.connect(window.location.origin);
+            const socket = io.connect(window.location.origin, { transports: ['websocket'] });
             const desktopStream = document.getElementById('desktop-stream');
             const statusIndicator = document.getElementById('status-indicator');
             const streamPlaceholder = document.getElementById('stream-placeholder');
